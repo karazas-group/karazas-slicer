@@ -32,6 +32,30 @@ has no extra terms from us. Keep `NOTICE` with every copy.
 
 ## Where it stands
 
+- 2026-12-06, `dev` and `website`: more tree support speed for stacked parts
+  (`patches/tree-support-draw-speed.patch`, after the strips patch). The
+  seven logs at 4 walls, 5%: 213 s to 75 s in Node, and 73 s in Chromium,
+  so the pricer now shows the real slice. Plastic 1252.0 to 1251.5 and
+  1252.9 cm3 over two runs (the 17 min upstream slice gave 1251.7). What
+  changed in `draw_circles`, all for the same result:
+  - Every contact node carried a copy of the whole roof overhang, so one
+    overhang was unioned in hundreds of times. Each one is now added once.
+  - The floor search under each support piece walked every object layer
+    down to the bed. Only contacts inside the bottom gap and interface
+    height change anything, so it stops there. The top and bottom surfaces
+    are gathered once per layer with their boxes, a piece only looks at
+    surfaces near it, and those are cut to its box first.
+  - The four unions of a layer and the two halves of a big strip union run
+    side by side. On busy layers each united support piece takes its own
+    roof diff, and the contour simplify runs per piece, in the same order.
+  - The clip to the bed is skipped when the bed is a plain rectangle and
+    everything is already inside it.
+  Same check as the strips patch: 32 models, 3 runs each against the shipped
+  build's 3. Total plastic moved 0.023%, the largest average shift is 1.03%
+  on bracket_rotated (its own spread is 1.82%), and 9 cases sat outside the
+  old range (the old build against its own reruns: 35). The 64 slices took
+  27 s instead of 47 s. `eval/gate.cjs --tol=0.05` gives the shipped build's
+  numbers.
 - 2026-12-06, `dev` and `website`: tree supports under long overhangs
   (`patches/tree-support-strips.patch`). A friend's model, seven 37 cm logs
   stacked, took 17 min with the pricer's tree-slim supports, so the pricer

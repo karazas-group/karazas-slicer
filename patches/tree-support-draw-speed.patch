@@ -1,0 +1,278 @@
+--- a/src/libslic3r/Support/TreeSupport.cpp
++++ b/src/libslic3r/Support/TreeSupport.cpp
+@@ -22,6 +22,7 @@
+ #include <tbb/concurrent_unordered_set.h>
+ #include <tbb/concurrent_vector.h>
+ #include <tbb/parallel_for.h>
++#include <tbb/parallel_invoke.h>
+ #include <tbb/parallel_for_each.h>
+ 
+ #include <boost/log/trivial.hpp>
+@@ -1968,12 +1969,69 @@
+         for (size_t i = begin; i < end; ++i) part.emplace_back(polys[order[i]]);
+         return union_ex(part);
+     }
++    // The halves are independent, so big ones go to two threads; the result
++    // is the same as one after the other.
+     const size_t mid = begin + (end - begin) / 2;
+-    ExPolygons out = union_in_x_order(polys, order, begin, mid);
+-    append(out, union_in_x_order(polys, order, mid, end));
++    ExPolygons out, right;
++    if (end - begin >= 256)
++        tbb::parallel_invoke([&] { out = union_in_x_order(polys, order, begin, mid); },
++                             [&] { right = union_in_x_order(polys, order, mid, end); });
++    else {
++        out   = union_in_x_order(polys, order, begin, mid);
++        right = union_in_x_order(polys, order, mid, end);
++    }
++    append(out, std::move(right));
+     return union_ex(out);
+ }
+ 
++// KZ: every contact node of an overhang carries a copy of the whole overhang
++// (generate_contact_points), and each node in the interface layers below it
++// added that copy, offset, to its layer. Under a long overhang that is
++// hundreds of copies of one polygon in a single union. Now each one goes into
++// each group once; the union covers the same area either way.
++using RoofOverhangsSeen = std::vector<std::pair<const ExPolygons*, const ExPolygon*>>;
++static void add_roof_overhang(ExPolygons &dest, RoofOverhangsSeen &seen, const ExPolygon &overhang, double xy_distance_scaled)
++{
++    for (const auto &s : seen)
++        if (s.first == &dest && *s.second == overhang) return;
++    seen.emplace_back(&dest, &overhang);
++    if (overhang.contour.size() > 100 || overhang.holes.size() > 1)
++        dest.emplace_back(overhang);
++    else
++        append(dest, offset_ex({ overhang }, xy_distance_scaled));
++}
++
++// KZ: after union_if_many, base_areas are separate pieces that don't
++// overlap, so each piece minus the roofs near it gives the same area as the
++// whole layer minus all the roofs, without one sweep across the layer.
++static ExPolygons diff_each(const ExPolygons &pieces, const ExPolygons &clip)
++{
++    std::vector<ExPolygons> out(pieces.size());
++    tbb::parallel_for(tbb::blocked_range<size_t>(0, pieces.size()), [&](const tbb::blocked_range<size_t> &range) {
++        for (size_t i = range.begin(); i < range.end(); ++i)
++            out[i] = diff_ex(pieces[i], ClipperUtils::clip_clipper_polygons_with_subject_bbox(clip, get_extents(pieces[i])));
++    });
++    ExPolygons all;
++    for (ExPolygons &o : out) append(all, std::move(o));
++    return all;
++}
++
++// KZ: clipping to the bed changes nothing when the bed is a plain rectangle
++// and everything is already well inside it, so that clip is skipped.
++static void kz_clip_to_bed(ExPolygons &polys, const ExPolygon &bed)
++{
++    if (polys.empty()) return;
++    const Polygon &c = bed.contour;
++    if (bed.holes.empty() && c.size() == 4) {
++        const BoundingBox bb = get_extents(c);
++        const BoundingBox box = get_extents(polys);
++        if (std::abs(c.area()) == double(bb.size().x()) * double(bb.size().y()) &&
++            box.min.x() > bb.min.x() && box.min.y() > bb.min.y() && box.max.x() < bb.max.x() && box.max.y() < bb.max.y())
++            return;
++    }
++    polys = intersection_ex(polys, bed);
++}
++
+ static ExPolygons union_if_many(ExPolygons &&polys)
+ {
+     if (polys.size() <= 256) return std::move(polys);
+@@ -2038,6 +2096,30 @@
+         return;
+     BOOST_LOG_TRIVIAL(info) << "draw_circles for object: " << m_object->model_object()->name;
+ 
++    // KZ: the floor search below looks at the top and bottom surfaces of every
++    // object layer under every piece of support. They're the same for every
++    // support layer, so they're gathered once here, with their bounding boxes.
++    // A piece whose box misses all of a layer's surfaces can't touch them, so
++    // that layer is never a contact and is skipped without a clip.
++    struct KzFloorSurfaces { Polygons polys; std::vector<BoundingBox> boxes; BoundingBox box; };
++    std::vector<KzFloorSurfaces> kz_floor_surfaces;
++    if (!m_object_config->support_on_build_plate_only.value && (bottom_gap_height > EPSILON || number_of_support_interface_bottom_layers(config) > 0)) {
++        kz_floor_surfaces.resize(m_object->layer_count());
++        tbb::parallel_for(tbb::blocked_range<size_t>(0, kz_floor_surfaces.size()), [&](const tbb::blocked_range<size_t> &range) {
++            for (size_t idx = range.begin(); idx < range.end(); ++idx) {
++                const Layer *layer = m_object->get_layer(idx);
++                KzFloorSurfaces &f = kz_floor_surfaces[idx];
++                f.polys = collect_region_slices_by_type(*layer, stTop);
++                polygons_append(f.polys, collect_region_slices_by_type(*layer, stBottom));
++                f.boxes.reserve(f.polys.size());
++                for (const Polygon &poly : f.polys) {
++                    f.boxes.emplace_back(get_extents(poly));
++                    f.box.merge(f.boxes.back());
++                }
++            }
++        });
++    }
++
+     tbb::parallel_for(tbb::blocked_range<size_t>(0, m_ts_data->layer_heights.size()),
+         [&](const tbb::blocked_range<size_t>& range)
+         {
+@@ -2100,6 +2182,7 @@
+                 //Draw the support areas and add the roofs appropriately to the support roof instead of normal areas.
+                 ts_layer->lslices.reserve(curr_layer_nodes.size());
+                 ExPolygons area_poly;  // the polygon node area which will be printed as normal support
++                RoofOverhangsSeen roof_overhangs_seen;
+                 for (const SupportNode* p_node : curr_layer_nodes)
+                 {
+                     if (print->canceled())
+@@ -2109,6 +2192,7 @@
+                     // ORCA: Cap top interface height in mm based on per-node support layer height.
+                     const coordf_t top_interface_height = coordf_t(top_interface_layers) * node.height;
+                     ExPolygons area;
++                    const ExPolygon *roof_overhang = nullptr;
+                     // Generate directly from overhang polygon if one of the following is true:
+                     // 1) node is a normal part of hybrid support
+                     // 2) node is virtual
+@@ -2158,64 +2242,72 @@
+ 
+                         // merge overhang to get a smoother interface surface
+                         // Do not merge when buildplate_only is on, because some underneath nodes may have been deleted.
+-                        if (top_interface_layers > 0 && node.support_roof_layers_below > 0 && !on_buildplate_only && !node.is_sharp_tail) {
+-                            ExPolygons overhang_expanded;
+-                            if (node.overhang.contour.size() > 100 || node.overhang.holes.size()>1)
+-                                overhang_expanded.emplace_back(node.overhang);
+-                            else {
+-                                overhang_expanded = offset_ex({ node.overhang }, scale_(m_ts_data->m_xy_distance));
+-                            }
+-                            append(area, overhang_expanded);
+-                        }
++                        if (top_interface_layers > 0 && node.support_roof_layers_below > 0 && !on_buildplate_only && !node.is_sharp_tail)
++                            roof_overhang = &node.overhang; // KZ: added once per group below
+                     }
+ 
++                    ExPolygons *group;
+                     if (obj_layer_nr>0 && node.distance_to_top < 0)
+-                        append(roof_gap_areas, area);
++                        group = &roof_gap_areas;
+                     // ORCA: Roof1stLayer must also fit inside the mm cap.
+                     else if (obj_layer_nr > 0 && node.support_roof_layers_below == 1 &&
+                              (node.dist_mm_to_top - this->top_z_distance) < top_interface_height + EPSILON && node.is_sharp_tail==false)
+                     {
+-                        append(roof_1st_layer, area);
++                        group = &roof_1st_layer;
+                         max_layers_above_roof1 = std::max(max_layers_above_roof1, node.dist_mm_to_top);
+                     }
+                     // ORCA: Roof layers must also fit inside the mm cap.
+                     else if (obj_layer_nr > 0 && node.support_roof_layers_below > 1 &&
+                              (node.dist_mm_to_top - this->top_z_distance) < top_interface_height + EPSILON && node.is_sharp_tail == false)
+                     {
+-                        append(roof_areas, area);
++                        group = &roof_areas;
+                         max_layers_above_roof = std::max(max_layers_above_roof, node.dist_mm_to_top);
+                     }
+                     else
+                     {
+-                        append(base_areas, area);
++                        group = &base_areas;
+                         max_layers_above_base = std::max(max_layers_above_base, node.dist_mm_to_top);
+                     }
++                    append(*group, area);
++                    if (roof_overhang)
++                        add_roof_overhang(*group, roof_overhangs_seen, *roof_overhang, scale_(m_ts_data->m_xy_distance));
+ 
+                 }
+ 
+                 //m_object->print()->set_status(65, (boost::format( _u8L("Support: generate polygons at layer %d")) % layer_nr).str());
+ 
+                 // join roof segments
+-                roof_areas     = union_if_many(std::move(roof_areas));
+-                roof_1st_layer = union_if_many(std::move(roof_1st_layer));
+-                roof_gap_areas = union_if_many(std::move(roof_gap_areas));
+-                base_areas     = union_if_many(std::move(base_areas));
++                const bool base_united = base_areas.size() > 256; // see union_if_many
++                // KZ: four independent unions, side by side.
++                tbb::parallel_invoke([&] { roof_areas     = union_if_many(std::move(roof_areas)); },
++                                     [&] { roof_1st_layer = union_if_many(std::move(roof_1st_layer)); },
++                                     [&] { roof_gap_areas = union_if_many(std::move(roof_gap_areas)); },
++                                     [&] { base_areas     = union_if_many(std::move(base_areas)); });
+                 roof_areas     = diff_clipped(offset2_ex(roof_areas, line_width_scaled, -line_width_scaled), get_collision(false));
+-                roof_areas     = intersection_ex(roof_areas, m_machine_border);
++                kz_clip_to_bed(roof_areas, m_machine_border);
+                 roof_1st_layer = diff_clipped(offset2_ex(roof_1st_layer, line_width_scaled, -line_width_scaled), get_collision(false));
+ 
+                 // roof_1st_layer and roof_areas may intersect, so need to subtract roof_areas from roof_1st_layer
+                 roof_1st_layer = diff_ex(roof_1st_layer, ClipperUtils::clip_clipper_polygons_with_subject_bbox(roof_areas,get_extents(roof_1st_layer)));
+-                roof_1st_layer = intersection_ex(roof_1st_layer, m_machine_border);
++                kz_clip_to_bed(roof_1st_layer, m_machine_border);
+ 
+                 ExPolygons roofs; append(roofs, roof_1st_layer); append(roofs, roof_areas);append(roofs, roof_gap_areas);
+-                base_areas = diff_ex(base_areas, ClipperUtils::clip_clipper_polygons_with_subject_bbox(roofs, get_extents(base_areas)));
+-                base_areas = intersection_ex(base_areas, m_machine_border);
++                if (base_united)
++                    base_areas = diff_each(base_areas, roofs);
++                else
++                    base_areas = diff_ex(base_areas, ClipperUtils::clip_clipper_polygons_with_subject_bbox(roofs, get_extents(base_areas)));
++                kz_clip_to_bed(base_areas, m_machine_border);
+ 
+                 if (SQUARE_SUPPORT) {
+                     // simplify support contours
++                    // KZ: each piece on its own thread, joined back in the same order.
++                    std::vector<ExPolygons> simplified(base_areas.size());
++                    tbb::parallel_for(tbb::blocked_range<size_t>(0, base_areas.size()), [&](const tbb::blocked_range<size_t> &range) {
++                        for (size_t i = range.begin(); i < range.end(); ++i)
++                            base_areas[i].simplify(scale_(line_width / 2), &simplified[i]);
++                    });
+                     ExPolygons base_areas_simplified;
+-                    for (auto &area : base_areas) { area.simplify(scale_(line_width / 2), &base_areas_simplified); }
++                    for (ExPolygons &piece : simplified) append(base_areas_simplified, std::move(piece));
+                     base_areas = std::move(base_areas_simplified);
+                 }
+                 // ORCA:
+@@ -2234,6 +2326,9 @@
+                     const coordf_t layer_bottom_z = ts_layer->bottom_z();
+                     ExPolygons new_base_areas;
+                     ExPolygons new_floor_areas;
++                    // KZ: a band keeps only the surfaces near its piece. The ops below
++                    // only look inside the piece grown by the margin (a miter offset
++                    // reaches at most 3x), so the far ones never change their result.
+                     struct ContactBand {
+                         coordf_t z = 0.0;
+                         Polygons surfaces;
+@@ -2242,20 +2337,36 @@
+                         ExPolygons comp_poly { comp };
+                         bool found_contact = false;
+                         std::vector<ContactBand> bands;
++                        const BoundingBox comp_box = get_extents(comp.contour);
++                        BoundingBox near_box = comp_box;
++                        near_box.offset(4. * scale_(m_support_params.support_extrusion_width));
+ 
+                         // Search downward for object layers whose TOP/BOTTOM surfaces intersect this component.
+                         for (size_t idx = obj_layer_nr + 1; idx-- > 0;) {
+                             const Layer* below_layer = m_object->get_layer(idx);
+-                            Polygons top_surfaces = collect_region_slices_by_type(*below_layer, stTop);
+-                            Polygons bottom_surfaces = collect_region_slices_by_type(*below_layer, stBottom);
+-                            Polygons surf_union = top_surfaces;
+-                            polygons_append(surf_union, bottom_surfaces);
+-                            if (surf_union.empty())
++                            // KZ: the band loop below only acts on a contact whose gap or
++                            // interface reaches this layer. Layers go down in z, so once
++                            // one is too low, every one under it is too, and the result
++                            // is the same without looking at them.
++                            if (below_layer->print_z + bottom_gap_height + interface_height <= layer_bottom_z + EPSILON)
++                                break;
++                            const KzFloorSurfaces &surf = kz_floor_surfaces[idx];
++                            if (surf.polys.empty() || !surf.box.overlap(comp_box))
++                                continue;
++                            Polygons near;
++                            for (size_t i = 0; i < surf.polys.size(); ++i)
++                                if (surf.boxes[i].overlap(near_box)) near.emplace_back(surf.polys[i]);
++                            if (near.empty())
++                                continue;
++                            // A surface can be one long strip across the plate; only the
++                            // part inside near_box matters, so cut the rest off first.
++                            near = ClipperUtils::clip_clipper_polygons_with_subject_bbox(near, near_box);
++                            if (near.empty())
+                                 continue;
+ 
+-                            ExPolygons inter = intersection_ex(comp_poly, surf_union);
++                            ExPolygons inter = intersection_ex(comp_poly, near);
+                             if (!inter.empty()) {
+-                                bands.push_back(ContactBand{ below_layer->print_z, std::move(surf_union) });
++                                bands.push_back(ContactBand{ below_layer->print_z, std::move(near) });
+                                 found_contact = true;
+                             }
+                         }

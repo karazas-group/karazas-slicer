@@ -17,6 +17,7 @@ if [ ! -d upstream ]; then
   patch -p1 -s -d upstream < $REPO/patches/parallel-brim.patch
   patch -p1 -s -d upstream < $REPO/patches/infill-speed.patch
   patch -p1 -s -d upstream < $REPO/patches/tree-support-strips.patch
+  patch -p1 -s -d upstream < $REPO/patches/tree-support-draw-speed.patch
 fi
 
 cd deps-src
