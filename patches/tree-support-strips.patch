@@ -1,0 +1,54 @@
+--- a/src/libslic3r/Support/TreeSupport.cpp
++++ b/src/libslic3r/Support/TreeSupport.cpp
+@@ -1953,6 +1953,40 @@
+     return polygons_trimming;
+ }
+ 
++// KZ: a layer under a long overhang can hold a couple of thousand overlapping
++// branch circles of 100 points each. One Clipper sweep over all of them
++// crosses hundreds at every scan line (about 5 s a layer on two stacked
++// 37 cm logs). Uniting them a few dozen at a time in order along X, then
++// joining the halves, keeps every sweep narrow. The area is the same; only
++// the new crossing points are rounded. Layers with fewer pieces are left
++// as they were.
++static ExPolygons union_in_x_order(const ExPolygons &polys, const std::vector<size_t> &order, size_t begin, size_t end)
++{
++    if (end - begin <= 32) {
++        ExPolygons part;
++        part.reserve(end - begin);
++        for (size_t i = begin; i < end; ++i) part.emplace_back(polys[order[i]]);
++        return union_ex(part);
++    }
++    const size_t mid = begin + (end - begin) / 2;
++    ExPolygons out = union_in_x_order(polys, order, begin, mid);
++    append(out, union_in_x_order(polys, order, mid, end));
++    return union_ex(out);
++}
++
++static ExPolygons union_if_many(ExPolygons &&polys)
++{
++    if (polys.size() <= 256) return std::move(polys);
++    std::vector<std::pair<coord_t, size_t>> keyed;
++    keyed.reserve(polys.size());
++    for (size_t i = 0; i < polys.size(); ++i) keyed.emplace_back(get_extents(polys[i].contour).min.x(), i);
++    std::sort(keyed.begin(), keyed.end());
++    std::vector<size_t> order;
++    order.reserve(keyed.size());
++    for (const auto &k : keyed) order.push_back(k.second);
++    return union_in_x_order(polys, order, 0, order.size());
++}
++
+ void TreeSupport::draw_circles()
+ {
+     const PrintObjectConfig &config = m_object->config();
+@@ -2162,6 +2196,10 @@
+                 //m_object->print()->set_status(65, (boost::format( _u8L("Support: generate polygons at layer %d")) % layer_nr).str());
+ 
+                 // join roof segments
++                roof_areas     = union_if_many(std::move(roof_areas));
++                roof_1st_layer = union_if_many(std::move(roof_1st_layer));
++                roof_gap_areas = union_if_many(std::move(roof_gap_areas));
++                base_areas     = union_if_many(std::move(base_areas));
+                 roof_areas     = diff_clipped(offset2_ex(roof_areas, line_width_scaled, -line_width_scaled), get_collision(false));
+                 roof_areas     = intersection_ex(roof_areas, m_machine_border);
+                 roof_1st_layer = diff_clipped(offset2_ex(roof_1st_layer, line_width_scaled, -line_width_scaled), get_collision(false));
