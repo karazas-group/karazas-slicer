@@ -41,7 +41,9 @@ has no extra terms from us. Keep `NOTICE` with every copy.
   them on every scan line (about 5 s a layer). Layers with more than 256
   pieces are now united 32 at a time in order along X, then joined in
   halves. Same area; only the new crossing points are rounded. Two of the
-  logs: 144 s to 26 s, 497.4 to 497.6 g.
+  logs: 144 s to 26 s, 497.4 to 497.6 g. The whole model at 4 walls, 5%:
+  1040 s to 213 s, 1251.7 to 1252.3 cm3. That is still over the pricer's
+  2 min limit on a 4-core box, so it still shows the layer estimate.
   Tree-slim slices aren't repeatable run to run (threads), so this can't be
   checked bit for bit. On 32 models at 2 walls/15% and 4 walls/5%, 5 runs
   before and 4 after, no case's average moved more than 0.38% (the old
