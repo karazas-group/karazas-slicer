@@ -32,6 +32,24 @@ has no extra terms from us. Keep `NOTICE` with every copy.
 
 ## Where it stands
 
+- 2026-12-06, `dev` and `website`: tree supports under long overhangs
+  (`patches/tree-support-strips.patch`). A friend's model, seven 37 cm logs
+  stacked, took 17 min with the pricer's tree-slim supports, so the pricer
+  gave up and used its layer estimate. Under a long overhang one layer holds
+  up to about 1800 overlapping branch circles of 100 points each, and
+  `draw_circles` united them in one Clipper sweep that crosses hundreds of
+  them on every scan line (about 5 s a layer). Layers with more than 256
+  pieces are now united 32 at a time in order along X, then joined in
+  halves. Same area; only the new crossing points are rounded. Two of the
+  logs: 144 s to 26 s, 497.4 to 497.6 g.
+  Tree-slim slices aren't repeatable run to run (threads), so this can't be
+  checked bit for bit. On 32 models at 2 walls/15% and 4 walls/5%, 5 runs
+  before and 4 after, no case's average moved more than 0.38% (the old
+  build's own spread goes up to 1.8%), total plastic moved 0.013%, and the
+  64 slices took 47 s instead of 89 s. The gate (`--tol=0.05`, grid
+  supports and none) gives the shipped build's numbers. One case is flaky on
+  its own: invcone with supports flips between 3145.35 and 3145.68 mm (2
+  walls, 15%) on both builds.
 - 2026-11-09, `dev`: three exact speedups (`patches/infill-speed.patch`,
   `patches/boost-voronoi-mul.patch`), gate still 54/54 bit-identical.
   Infill connecting used 10 mm grid cells, so every short gyroid segment
